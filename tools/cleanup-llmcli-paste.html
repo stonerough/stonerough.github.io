@@ -79,7 +79,7 @@ button:hover {
 </head>
 <body>
   <h1>Cleanup llmcli Paste</h1>
-  <p class="description">Paste llmcli terminal output to strip You:/Assistant: labels, fix wrapped-line whitespace, and join lines into clean text.</p>
+  <p class="description">Paste llmcli terminal output to strip You:/Assistant: labels, drop chain-of-thought reasoning and the Answer: label (keeping only the answer text), remove token usage lines, fix wrapped-line whitespace, and join lines into clean text.</p>
 
   <textarea id="input" placeholder="Paste your llmcli terminal text here..." autofocus></textarea>
 
@@ -97,36 +97,77 @@ const copyBtn = document.getElementById('copyBtn');
 const copiedMsg = document.getElementById('copiedMsg');
 
 function cleanup(text) {
-  // Strip llmcli's "You:" and "Assistant:" line labels (with optional space)
-  text = text.replace(/^(You:|Assistant:)\s*/gm, '');
+  const rawLines = text.split('\n');
 
-  // Split into lines
-  const lines = text.split('\n');
+  // Split into turns using the You:/Assistant: labels themselves as
+  // boundaries, rather than blank lines. Blank lines can no longer be
+  // trusted as turn separators now that reasoning blocks contain their
+  // own internal paragraph breaks (blank lines within a single
+  // Assistant turn, between the reasoning and the Answer: line).
+  const turns = [];
+  let current = { type: 'text', lines: [] };
 
-  // Group lines into paragraphs. A blank (or whitespace-only) line
-  // signals a paragraph break.
-  const paragraphs = [];
-  let current = [];
-
-  for (const line of lines) {
-    if (line.trim() === '') {
-      if (current.length) {
-        paragraphs.push(current);
-        current = [];
+  for (const line of rawLines) {
+    const assistantMatch = line.match(/^Assistant:\s*(.*)$/);
+    const youMatch = line.match(/^You:\s*(.*)$/);
+    if (assistantMatch || youMatch) {
+      if (current.lines.length > 0 || current.type !== 'text') {
+        turns.push(current);
       }
+      current = { type: assistantMatch ? 'assistant' : 'user', lines: [] };
+      const remainder = (assistantMatch || youMatch)[1];
+      if (remainder !== undefined) current.lines.push(remainder);
     } else {
-      current.push(line.trim());
+      current.lines.push(line);
     }
   }
-  if (current.length) {
-    paragraphs.push(current);
+  turns.push(current);
+
+  // Groups lines into paragraphs on blank lines, joining wrapped lines
+  // within a paragraph with a single space.
+  function toParagraphs(lines) {
+    const paragraphs = [];
+    let acc = [];
+    for (const l of lines) {
+      if (l.trim() === '') {
+        if (acc.length) { paragraphs.push(acc); acc = []; }
+      } else {
+        acc.push(l.trim());
+      }
+    }
+    if (acc.length) paragraphs.push(acc);
+    return paragraphs.map(p => p.join(' ').replace(/\s{2,}/g, ' '));
   }
 
-  // Join lines within each paragraph with a single space,
-  // then collapse any runs of whitespace
-  return paragraphs
-    .map(p => p.join(' ').replace(/\s{2,}/g, ' '))
-    .join('\n\n');
+  const outputParagraphs = [];
+
+  for (const turn of turns) {
+    // Token usage lines (e.g. "+118 tokens (context: 49, session total: 167)")
+    // get stripped from every turn regardless of type.
+    const lines = turn.lines.filter(l => !/^\+\d+\s*tokens\b/i.test(l.trim()));
+
+    if (turn.type === 'assistant') {
+      // If an Answer: line is present, chain-of-thought reasoning
+      // preceded it and gets dropped entirely; only the answer itself
+      // (with the label stripped) is kept. If there's no Answer: line,
+      // the model had no reasoning to separate out, so the turn's
+      // content is the answer as-is.
+      const answerIdx = lines.findIndex(l => /^Answer:\s*/.test(l));
+      let keptLines;
+      if (answerIdx !== -1) {
+        const rest = lines.slice(answerIdx);
+        rest[0] = rest[0].replace(/^Answer:\s*/, '');
+        keptLines = rest;
+      } else {
+        keptLines = lines;
+      }
+      outputParagraphs.push(...toParagraphs(keptLines));
+    } else {
+      outputParagraphs.push(...toParagraphs(lines));
+    }
+  }
+
+  return outputParagraphs.join('\n\n');
 }
 
 input.addEventListener('input', () => {
